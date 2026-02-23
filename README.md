@@ -1,6 +1,6 @@
 # 🧊 MagicCube ESP32/ESP8266
 
-An ESP32-based smart IoT cube with gesture recognition, orientation detection, and Home Assistant integration via MQTT.
+An implementation of the Aqara MAgicCube using ESP32/ESP8266-based smart IoT cube with gesture recognition, orientation detection, and Home Assistant integration via MQTT.
 
 ---
 

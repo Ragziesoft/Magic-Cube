@@ -1486,16 +1486,18 @@ if (DEBUG) {
 
 ## 📞 Support & Resources
 
-- **GitHub Repository:** [Your GitHub URL]
-- **Issues & Bugs:** [GitHub Issues URL]
-- **Home Assistant Forum:** [Forum Thread URL]
-- **Discord Community:** [Discord Invite URL]
-- **Video Tutorial:** [YouTube URL]
+## 🔗 Project Links & Support
+
+- **GitHub Repository:**  
+  https://github.com/Ragziesoft/MagicCube
+
+- **Issues & Bug Reports:**  
+  https://github.com/Ragziesoft/MagicCube/issues
 
 ---
 
 **Last Updated:** January 2026  
 **Firmware Version:** 1.0  
 **Documentation Version:** 1.0  
-**Author:** Raghu  
+**Author:** Ragziesoft 
 **License:** MIT

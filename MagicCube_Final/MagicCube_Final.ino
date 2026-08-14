@@ -16,6 +16,11 @@
 #include <Wire.h>
 #include <esp_task_wdt.h>
 
+// Non-secret device config - kept out of secrets.h on purpose.
+#define MQTT_CLIENT_ID      "MagicCube01"
+#define MQTT_PUBLISH_TOPIC  "home/magiccube/status"
+#define MQTT_SUBSCRIBE_TOPIC "home/magiccube/command"
+
 #define DEBUG true
 #define ACTIVE_TIME 5000
 #define SAMPLE_INTERVAL 50
@@ -61,6 +66,7 @@ Adafruit_MPU6050 mpu;
 RTC_DATA_ATTR int bootCount = 0;
 int consecutiveErrors = 0;
 int mpuFailCount = 0;
+bool mpuReady = false;
 
 volatile bool vibrationDetected = false;
 unsigned long lastVibrationTime = 0;
@@ -83,6 +89,8 @@ bool isRotating = false;
 
 void connectWiFi();
 void connectMQTT();
+bool initMPU();
+bool readMPU(sensors_event_t &a, sensors_event_t &g, sensors_event_t &temp);
 float readBatteryVoltage();
 int calculateBatteryPercentage(float voltage);
 void sendToHass(String action, String face, sensors_event_t a);
@@ -102,22 +110,27 @@ void setup() {
   Serial.begin(115200);
   delay(200);
 
+  // Arduino-ESP32 core 3.x/IDF5 watchdog API (config-struct form).
+  esp_task_wdt_config_t wdtConfig = {
+    .timeout_ms = WDT_TIMEOUT * 1000,
+    .idle_core_mask = 0,
+    .trigger_panic = true
+  };
+  esp_task_wdt_init(&wdtConfig);
+  esp_task_wdt_add(NULL);
+
   bootCount++;
   if (DEBUG) {
     Serial.println("\n===== MagicCube Boot =====");
     Serial.printf("Boot count: %d\n", bootCount);
   }
 
+  esp_sleep_wakeup_cause_t wakeupCause = esp_sleep_get_wakeup_cause();
+  bool routineTimerWake = (wakeupCause == ESP_SLEEP_WAKEUP_TIMER);
+  if (DEBUG) Serial.printf("[Boot] wakeup_cause=%d\n", (int)wakeupCause);
+
   Wire.begin(I2C_SDA, I2C_SCL);
-  if (!mpu.begin()) {
-    Serial.println("[ERROR] MPU6050 not found!");
-    mpuFailCount++;
-  } else {
-    if (DEBUG) Serial.println("[MPU] Found and initialized");
-    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
-    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
-  }
+  mpuReady = initMPU();
 
   analogReadResolution(12);
   analogSetPinAttenuation(BATTERY_PIN, ADC_11db);
@@ -127,63 +140,87 @@ void setup() {
   batteryPercentage = calculateBatteryPercentage(batteryVoltage);
   if (DEBUG) Serial.printf("[Battery] %.2f V (%d%%)\n", batteryVoltage, batteryPercentage);
 
-  connectWiFi();
-  connectMQTT();
+  if (batteryVoltage <= BATTERY_CRITICAL_VOLTAGE) {
+    if (DEBUG) Serial.println("[Battery] CRITICAL - skipping WiFi/MQTT, sleeping immediately");
+    goToSleep();
+    return; // unreachable, esp_deep_sleep_start() does not return
+  }
 
-  sensors_event_t a, g, temp;
-  mpu.getEvent(&a, &g, &temp);
+  connectWiFi();
+  bool wifiOk = (WiFi.status() == WL_CONNECTED);
+  if (wifiOk) {
+    connectMQTT();
+  } else if (DEBUG) {
+    Serial.println("[MQTT] Skipping - WiFi not connected");
+  }
+
+  sensors_event_t a = {}, g = {}, temp = {};
+  if (mpuReady) readMPU(a, g, temp);
   currentFace = detectOrientation(a);
   lastFace = currentFace;
   if (DEBUG) Serial.printf("[Init] face=%s\n", currentFace.c_str());
-  // ---- ADD THIS LINE (BOOT PUBLISH) ---- */
   sendToHass("boot", currentFace, a);
-/* ------------------------------------- */
   wakeTime = millis();
 
-  while (millis() - wakeTime < ACTIVE_TIME) {
-    mpu.getEvent(&a, &g, &temp);
+  // On a routine timer-fallback wake (no vibration trigger) skip the full
+  // active gesture-sensing window to save power - just report a heartbeat.
+  if (!routineTimerWake) {
+    while (millis() - wakeTime < ACTIVE_TIME) {
+      esp_task_wdt_reset();
 
-    if (checkVibration()) {
-      sendToHass("vibration", currentFace, a);
-      lastActionTime = millis();
-      delay(300);
-    }
-    else if (detectShake(a)) {
-      sendToHass("shake", currentFace, a);
-      lastActionTime = millis();
-      delay(500);
-    }
-    else if (detectFlip(a, g)) {
-      delay(300);
-      mpu.getEvent(&a, &g, &temp);
-      String newFace = detectOrientation(a);
-      sendToHass("flip", newFace, a);
-      lastFace = currentFace;
-      currentFace = newFace;
-      lastActionTime = millis();
-      delay(500);
-    }
-    else if (detectRotation(g)) {
-      sendToHass(
-        totalRotation > 0 ? "rotate_clockwise" : "rotate_counterclockwise",
-        currentFace, a
-      );
-      lastActionTime = millis();
-      delay(500);
-    }
-    else if (detectTap(a)) {
-      sendToHass("tap", currentFace, a);
-      lastActionTime = millis();
-      delay(300);
-    }
+      if (!readMPU(a, g, temp)) {
+        delay(SAMPLE_INTERVAL);
+        continue;
+      }
 
-    delay(SAMPLE_INTERVAL);
+      if (checkVibration()) {
+        sendToHass("vibration", currentFace, a);
+        lastActionTime = millis();
+        delay(300);
+      }
+      else if (detectShake(a)) {
+        sendToHass("shake", currentFace, a);
+        lastActionTime = millis();
+        delay(500);
+      }
+      else if (detectFlip(a, g)) {
+        delay(300);
+        String newFace = currentFace;
+        sensors_event_t na, ng, nt;
+        if (readMPU(na, ng, nt)) {
+          a = na;
+          newFace = detectOrientation(a);
+        }
+        sendToHass("flip", newFace, a);
+        lastFace = currentFace;
+        currentFace = newFace;
+        lastActionTime = millis();
+        delay(500);
+      }
+      else if (detectRotation(g)) {
+        sendToHass(
+          totalRotation > 0 ? "rotate_clockwise" : "rotate_counterclockwise",
+          currentFace, a
+        );
+        lastActionTime = millis();
+        delay(500);
+      }
+      else if (detectTap(a)) {
+        sendToHass("tap", currentFace, a);
+        lastActionTime = millis();
+        delay(300);
+      }
+
+      delay(SAMPLE_INTERVAL);
+    }
   }
 
-  sensors_event_t a2, g2, t2;
-  mpu.getEvent(&a2, &g2, &t2);
-  String finalFace = detectOrientation(a2);
-  sendToHass("idle", finalFace, a2);
+  sensors_event_t a2 = a, g2 = g, t2 = temp;
+  String finalFace = currentFace;
+  if (mpuReady && readMPU(a2, g2, t2)) {
+    finalFace = detectOrientation(a2);
+  }
+  sendToHass(routineTimerWake ? "heartbeat" : "idle", finalFace, a2);
 
   goToSleep();
 }
@@ -219,23 +256,52 @@ bool checkVibration() {
   return false;
 }
 
+// ---------------- MPU6050 ----------------
+
+bool initMPU() {
+  for (int i = 0; i < MPU_INIT_RETRIES; i++) {
+    if (mpu.begin()) {
+      mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+      mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+      mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+      if (DEBUG) Serial.println("[MPU] Found and initialized");
+      return true;
+    }
+    mpuFailCount++;
+    if (DEBUG) Serial.printf("[MPU] Init attempt %d/%d failed\n", i + 1, MPU_INIT_RETRIES);
+    delay(MPU_STABILITY_DELAY);
+  }
+  Serial.println("[ERROR] MPU6050 not found after retries!");
+  return false;
+}
+
+bool readMPU(sensors_event_t &a, sensors_event_t &g, sensors_event_t &temp) {
+  if (!mpuReady) return false;
+  for (int i = 0; i < MPU_READ_RETRIES; i++) {
+    if (mpu.getEvent(&a, &g, &temp)) return true;
+    delay(10);
+  }
+  if (DEBUG) Serial.println("[MPU] Read failed after retries");
+  return false;
+}
+
 // ---------------- WiFi & MQTT ----------------
 
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  
+
   if (DEBUG) {
     Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
   }
-  
+
   int tries = 0;
   while (WiFi.status() != WL_CONNECTED && tries < WIFI_RETRY_COUNT) {
     delay(WIFI_RETRY_DELAY);
     if (DEBUG) Serial.print(".");
     tries++;
   }
-  
+
   if (WiFi.status() == WL_CONNECTED) {
     if (DEBUG) {
       Serial.println(" Connected!");
@@ -251,21 +317,21 @@ void connectWiFi() {
 
 void connectMQTT() {
   client.setServer(MQTT_SERVER, MQTT_PORT);
-  
+
   if (DEBUG) {
     Serial.printf("[MQTT] Connecting to %s:%d\n", MQTT_SERVER, MQTT_PORT);
   }
-  
+
   int attempts = 0;
   while (!client.connected() && attempts < MQTT_RETRY_COUNT) {
     if (DEBUG) Serial.printf("[MQTT] Attempt %d/%d...\n", attempts + 1, MQTT_RETRY_COUNT);
-    
+
     // Connect with username and password
-    if (client.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASSWORD)) {
+    if (client.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASS)) {
       if (DEBUG) Serial.println("[MQTT] Connected!");
       break;
     }
-    
+
     if (DEBUG) {
       Serial.print("[MQTT] Failed, rc=");
       Serial.println(client.state());
@@ -281,11 +347,11 @@ void connectMQTT() {
       //  4: MQTT_CONNECT_BAD_CREDENTIALS
       //  5: MQTT_CONNECT_UNAUTHORIZED
     }
-    
+
     delay(MQTT_RETRY_DELAY);
     attempts++;
   }
-  
+
   if (!client.connected() && DEBUG) {
     Serial.println("[MQTT] Failed to connect after all attempts");
   }
@@ -365,7 +431,12 @@ bool detectRotation(sensors_event_t g) {
 }
 
 bool detectFlip(sensors_event_t a, sensors_event_t g) {
-  return fabs(g.gyro.z * 57.2958) > FLIP_THRESHOLD;
+  // Flip = tilting the cube over (X/Y gyro axes), as distinct from
+  // detectRotation()'s in-plane spin, which is measured on the Z axis.
+  float gx = g.gyro.x * RAD_TO_DEG;
+  float gy = g.gyro.y * RAD_TO_DEG;
+  float tiltRate = sqrt(gx * gx + gy * gy);
+  return tiltRate > FLIP_THRESHOLD;
 }
 
 bool detectTap(sensors_event_t a) {
@@ -393,7 +464,7 @@ void sendToHass(String action, String face, sensors_event_t a) {
 
   // Get Wi-Fi RSSI
   int rssi = WiFi.RSSI();
-  
+
   // Determine cube status
   String cubeStatus = (action == "idle") ? "idle" : "active";
 
@@ -429,4 +500,3 @@ void goToSleep() {
   esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_DURATION * 1000000ULL);
   esp_deep_sleep_start();
 }
-

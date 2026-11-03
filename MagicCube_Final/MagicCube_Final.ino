@@ -17,7 +17,7 @@
 #include <esp_task_wdt.h>
 
 // Non-secret device config - kept out of secrets.h on purpose.
-#define MQTT_CLIENT_ID      "MagicCube01"
+#define MQTT_CLIENT_ID      "MagicCube"
 #define MQTT_PUBLISH_TOPIC  "home/magiccube/status"
 #define MQTT_SUBSCRIBE_TOPIC "home/magiccube/command"
 
@@ -289,6 +289,19 @@ bool readMPU(sensors_event_t &a, sensors_event_t &g, sensors_event_t &temp) {
 
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
+
+  // Static IP skips DHCP negotiation entirely, so every wake-from-deep-sleep
+  // reconnect is faster (and doesn't depend on the router handing back the
+  // same lease). Values come from secrets.h - keep STATIC_IP_ADDR outside
+  // your router's DHCP pool range to avoid address conflicts.
+  IPAddress staticIP(STATIC_IP_ADDR);
+  IPAddress gateway(STATIC_GATEWAY);
+  IPAddress subnet(STATIC_SUBNET);
+  IPAddress dns(STATIC_DNS);
+  if (!WiFi.config(staticIP, gateway, subnet, dns)) {
+    if (DEBUG) Serial.println("[WiFi] Static IP config failed, falling back to DHCP");
+  }
+
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   if (DEBUG) {
@@ -306,6 +319,7 @@ void connectWiFi() {
     if (DEBUG) {
       Serial.println(" Connected!");
       Serial.printf("[WiFi] IP: %s\n", WiFi.localIP().toString().c_str());
+      Serial.printf("[WiFi] MAC: %s\n", WiFi.macAddress().c_str());
       Serial.printf("[WiFi] RSSI: %d dBm\n", WiFi.RSSI());
     }
   } else {
